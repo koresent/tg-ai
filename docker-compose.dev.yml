@@ -1,0 +1,12 @@
+services:
+  tg-ai-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tg-ai-dev
+    restart: unless-stopped
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    command: ["python", "bot.py"]

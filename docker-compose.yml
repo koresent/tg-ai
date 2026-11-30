@@ -1,0 +1,7 @@
+services:
+  tg-ai:
+    image: ghcr.io/koresent/tg-ai:latest
+    container_name: tg-ai
+    restart: unless-stopped
+    env_file:
+      - .env
