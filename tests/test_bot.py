@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock
 
 import bot as tg_bot
 import pytest
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Chat, Message, Update, User
 from openai import OpenAIError
 
@@ -134,6 +136,7 @@ def test_stream_to_inline_message_success() -> None:
         last_call = bot.edit_message_text.await_args_list[-1].kwargs
         assert last_call["inline_message_id"] == "inline-1"
         assert last_call["text"] == "Hello, world!"
+        assert last_call["parse_mode"] == ParseMode.HTML
         assert last_call["reply_markup"] is None
 
     asyncio.run(run())
@@ -159,6 +162,50 @@ def test_stream_to_inline_message_api_error() -> None:
         await tg_bot.stream_to_inline_message(bot, client, config, "inline-2", "hi")
         last_call = bot.edit_message_text.await_args_list[-1].kwargs
         assert last_call["text"] == "Error: LLM API request failed."
+        assert last_call["parse_mode"] == ParseMode.HTML
         assert last_call["reply_markup"] is None
 
     asyncio.run(run())
+
+
+def test_markdown_to_telegram_html() -> None:
+    src = (
+        "# Title\n"
+        "Hello **bold** and *italic* and `inline_code` with snake_case_var\n"
+        "```python\n"
+        "print('<tag>')\n"
+        "```\n"
+        "[link](https://example.com)"
+    )
+    rendered = tg_bot.markdown_to_telegram_html(src)
+    assert "<b>Title</b>" in rendered
+    assert "<b>bold</b>" in rendered
+    assert "<i>italic</i>" in rendered
+    assert "<code>inline_code</code>" in rendered
+    assert "snake_case_var" in rendered
+    assert '<pre><code class="language-python">print(\'&lt;tag&gt;\')</code></pre>' in rendered
+    assert '<a href="https://example.com">link</a>' in rendered
+
+
+def test_safe_edit_inline_message_falls_back_to_plain_on_parse_error() -> None:
+    async def run() -> None:
+        bot = AsyncMock()
+        bot.edit_message_text.side_effect = [
+            TelegramBadRequest(method=None, message="Bad Request: can't parse entities"),
+            None,
+        ]
+        await tg_bot.safe_edit_inline_message(bot, "inline-3", "**hello**")
+        assert bot.edit_message_text.await_count == 2
+        first_kwargs = bot.edit_message_text.await_args_list[0].kwargs
+        second_kwargs = bot.edit_message_text.await_args_list[1].kwargs
+        assert first_kwargs["parse_mode"] == ParseMode.HTML
+        assert second_kwargs["text"] == "**hello**"
+        assert "parse_mode" not in second_kwargs
+
+    asyncio.run(run())
+
+
+def test_build_bot_session_disables_keepalive() -> None:
+    session = tg_bot.build_bot_session()
+    assert session.timeout == 20.0
+    assert session._connector_init["force_close"] is True

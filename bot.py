@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import re
@@ -9,6 +10,8 @@ from typing import Any
 from uuid import uuid4
 
 from aiogram import BaseMiddleware, Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import (
     ChosenInlineResult,
@@ -132,6 +135,90 @@ def truncate_telegram_text(text: str, limit: int = TELEGRAM_MAX_MESSAGE_LENGTH) 
     return text[: limit - 3] + "..."
 
 
+_FENCED_CODE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n?(.*?)```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$", re.MULTILINE)
+_BLOCKQUOTE_RE = re.compile(r"(?:^&gt;\s?(.*)$\n?)+", re.MULTILINE)
+_BOLD_ASTERISK_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
+_BOLD_UNDERSCORE_RE = re.compile(r"__(.+?)__", re.DOTALL)
+_STRIKE_RE = re.compile(r"~~(.+?)~~", re.DOTALL)
+_ITALIC_ASTERISK_RE = re.compile(r"(?<!\*)\*(?!\*)([^*\n]+?)(?<!\*)\*(?!\*)")
+_ITALIC_UNDERSCORE_RE = re.compile(r"(?<!\w)_([^_\n]+?)_(?!\w)")
+
+
+def _format_markdown_segment(segment: str) -> str:
+    escaped = html.escape(segment, quote=False)
+
+    def _replace_link(match: re.Match[str]) -> str:
+        label = match.group(1)
+        url = match.group(2).replace('"', "%22")
+        return f'<a href="{url}">{label}</a>'
+
+    def _replace_blockquote(match: re.Match[str]) -> str:
+        lines = [re.sub(r"^&gt;\s?", "", line) for line in match.group(0).rstrip("\n").splitlines()]
+        suffix = "\n" if match.group(0).endswith("\n") else ""
+        return f"<blockquote>{'\n'.join(lines)}</blockquote>{suffix}"
+
+    escaped = _BLOCKQUOTE_RE.sub(_replace_blockquote, escaped)
+    escaped = _HEADING_RE.sub(r"<b>\1</b>", escaped)
+    escaped = _LINK_RE.sub(_replace_link, escaped)
+    escaped = _BOLD_ASTERISK_RE.sub(r"<b>\1</b>", escaped)
+    escaped = _BOLD_UNDERSCORE_RE.sub(r"<b>\1</b>", escaped)
+    escaped = _STRIKE_RE.sub(r"<s>\1</s>", escaped)
+    escaped = _ITALIC_ASTERISK_RE.sub(r"<i>\1</i>", escaped)
+    escaped = _ITALIC_UNDERSCORE_RE.sub(r"<i>\1</i>", escaped)
+    return escaped
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Convert standard LLM Markdown into Telegram-compatible HTML."""
+    placeholders: list[str] = []
+
+    def _store(value: str) -> str:
+        token = f"\x00PH{len(placeholders)}\x00"
+        placeholders.append(value)
+        return token
+
+    def _replace_fenced(match: re.Match[str]) -> str:
+        lang = html.escape(match.group(1).strip(), quote=True)
+        code = html.escape(match.group(2).strip("\n"), quote=False)
+        if lang:
+            return _store(f'<pre><code class="language-{lang}">{code}</code></pre>')
+        return _store(f"<pre>{code}</pre>")
+
+    def _replace_inline_code(match: re.Match[str]) -> str:
+        code = html.escape(match.group(1), quote=False)
+        return _store(f"<code>{code}</code>")
+
+    with_code = _FENCED_CODE_RE.sub(_replace_fenced, text)
+    with_code = _INLINE_CODE_RE.sub(_replace_inline_code, with_code)
+
+    formatted = _format_markdown_segment(with_code)
+    for idx, value in enumerate(placeholders):
+        formatted = formatted.replace(f"\x00PH{idx}\x00", value)
+    return formatted
+
+
+def render_bounded_telegram_html(text: str, limit: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> str | None:
+    """Render Markdown to Telegram HTML within the character limit, or None if it cannot fit."""
+    rendered = markdown_to_telegram_html(text)
+    if len(rendered) <= limit:
+        return rendered
+
+    low, high = 0, len(text)
+    best: str | None = None
+    while low <= high:
+        mid = (low + high) // 2
+        candidate = markdown_to_telegram_html(truncate_telegram_text(text, limit=mid))
+        if len(candidate) <= limit:
+            best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
 def extract_guest_prompt(message: Message, bot_username: str | None) -> str:
     raw_text = (message.text or message.caption or "").strip()
     if bot_username:
@@ -146,29 +233,53 @@ def extract_guest_prompt(message: Message, bot_username: str | None) -> str:
     return raw_text or reply_text
 
 
+async def _edit_inline_once(
+    bot: Bot,
+    inline_message_id: str,
+    text: str,
+    parse_mode: ParseMode | None = None,
+) -> bool:
+    """Attempt an inline message edit; return True if handled (success or non-parse error)."""
+    kwargs: dict[str, Any] = {
+        "inline_message_id": inline_message_id,
+        "text": text,
+        "reply_markup": None,
+    }
+    if parse_mode is not None:
+        kwargs["parse_mode"] = parse_mode
+
+    for attempt in range(2):
+        try:
+            await bot.edit_message_text(**kwargs)
+            return True
+        except TelegramRetryAfter as exc:
+            if attempt == 1:
+                logger.warning("Rate limited editing inline message %s: %s", inline_message_id, exc)
+                return True
+            await asyncio.sleep(exc.retry_after)
+        except TelegramBadRequest as exc:
+            msg = str(exc).lower()
+            if "message is not modified" in msg:
+                return True
+            if parse_mode is not None and "can't parse entities" in msg:
+                logger.debug("Falling back to plain text for inline message %s: %s", inline_message_id, exc)
+                return False
+            logger.warning("Failed to edit inline message %s: %s", inline_message_id, exc)
+            return True
+    return True
+
+
 async def safe_edit_inline_message(
     bot: Bot,
     inline_message_id: str,
     text: str,
 ) -> None:
-    bounded = truncate_telegram_text(text)
-    for attempt in range(2):
-        try:
-            await bot.edit_message_text(
-                inline_message_id=inline_message_id,
-                text=bounded,
-                reply_markup=None,
-            )
+    html_text = render_bounded_telegram_html(text)
+    if html_text is not None:
+        if await _edit_inline_once(bot, inline_message_id, html_text, parse_mode=ParseMode.HTML):
             return
-        except TelegramRetryAfter as exc:
-            if attempt == 1:
-                logger.warning("Rate limited editing inline message %s: %s", inline_message_id, exc)
-                return
-            await asyncio.sleep(exc.retry_after)
-        except TelegramBadRequest as exc:
-            if "message is not modified" not in str(exc).lower():
-                logger.warning("Failed to edit inline message %s: %s", inline_message_id, exc)
-            return
+
+    await _edit_inline_once(bot, inline_message_id, truncate_telegram_text(text))
 
 
 async def stream_to_inline_message(
@@ -279,6 +390,13 @@ def build_dispatcher(config: Config, client: AsyncOpenAI, bot_username: str | No
     return dp
 
 
+def build_bot_session() -> AiohttpSession:
+    # Disable keep-alive reuse so long-polling does not hang on stale proxy/NAT connections.
+    session = AiohttpSession(timeout=20.0)
+    session._connector_init["force_close"] = True
+    return session
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -286,7 +404,7 @@ async def main() -> None:
     )
 
     config = load_config()
-    bot = Bot(token=config.bot_token)
+    bot = Bot(token=config.bot_token, session=build_bot_session())
     client = AsyncOpenAI(
         api_key=config.llm_api_key,
         base_url=config.llm_base_url,
