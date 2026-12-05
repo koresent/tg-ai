@@ -209,3 +209,19 @@ def test_build_bot_session_disables_keepalive() -> None:
     session = tg_bot.build_bot_session()
     assert session.timeout == 20.0
     assert session._connector_init["force_close"] is True
+
+
+def test_extract_triggered_inline_prompt() -> None:
+    assert tg_bot.extract_triggered_inline_prompt("hello world") is None
+    assert tg_bot.extract_triggered_inline_prompt("0") is None
+    assert tg_bot.extract_triggered_inline_prompt("   ") is None
+    assert tg_bot.extract_triggered_inline_prompt("explain docker 0") == "explain docker"
+    assert tg_bot.extract_triggered_inline_prompt("explain docker0  ") == "explain docker"
+
+
+def test_build_inline_article_has_no_reply_markup() -> None:
+    article = tg_bot.build_inline_article("**Hello** world")
+    assert article.reply_markup is None
+    assert article.description == "**Hello** world"
+    assert article.input_message_content.message_text == "<b>Hello</b> world"
+    assert article.input_message_content.parse_mode == ParseMode.HTML

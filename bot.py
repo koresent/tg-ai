@@ -14,9 +14,6 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import (
-    ChosenInlineResult,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     InlineQuery,
     InlineQueryResultArticle,
     InputTextMessageContent,
@@ -29,6 +26,9 @@ from openai import AsyncOpenAI, OpenAIError
 
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 EDIT_THROTTLE_SECONDS = 1.5
+INLINE_WAIT_SECONDS = 12.0
+INLINE_CACHE_TTL_SECONDS = 120.0
+INLINE_TRIGGER_SUFFIX = "0"
 PLACEHOLDER_TEXT = "⏳ Generating..."
 DEFAULT_LLM_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_INLINE_MODEL = "google/gemini-3.8-flash"
@@ -338,36 +338,123 @@ async def stream_to_inline_message(
         await safe_edit_inline_message(bot, inline_message_id, "Error: failed to generate response.")
 
 
+async def generate_llm_response(
+    client: AsyncOpenAI,
+    config: Config,
+    prompt: str,
+) -> str:
+    """Generate a complete non-streaming response from the configured LLM."""
+    messages: list[dict[str, str]] = []
+    if config.system_prompt:
+        messages.append({"role": "system", "content": config.system_prompt})
+    messages.append({"role": "user", "content": prompt})
+
+    try:
+        response = await client.chat.completions.create(
+            model=config.inline_model,
+            messages=messages,
+            stream=False,
+        )
+        content = response.choices[0].message.content if response.choices else ""
+        return (content or "").strip() or "Empty response from LLM."
+    except OpenAIError:
+        logger.exception("LLM API error while handling inline prompt")
+        return "Error: LLM API request failed."
+    except Exception:
+        logger.exception("Unexpected error while handling inline prompt")
+        return "Error: failed to generate response."
+
+
+def extract_triggered_inline_prompt(raw_query: str, suffix: str = INLINE_TRIGGER_SUFFIX) -> str | None:
+    """Return the cleaned prompt if raw_query ends with the trigger suffix, else None."""
+    stripped = raw_query.rstrip()
+    if not stripped.endswith(suffix):
+        return None
+    prompt = stripped[: -len(suffix)].strip()
+    return prompt or None
+
+
+def build_inline_article(response_text: str) -> InlineQueryResultArticle:
+    """Build an inline article with HTML formatting (if valid) and no reply_markup."""
+    html_text = render_bounded_telegram_html(response_text)
+    if html_text is not None:
+        content = InputTextMessageContent(
+            message_text=html_text,
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        content = InputTextMessageContent(
+            message_text=truncate_telegram_text(response_text),
+        )
+
+    return InlineQueryResultArticle(
+        id=uuid4().hex,
+        title="AI Response",
+        description=truncate_telegram_text(response_text, limit=120),
+        input_message_content=content,
+    )
+
+
+@dataclass
+class _CachedGeneration:
+    task: asyncio.Task[str]
+    created_at: float
+
+
 def build_dispatcher(config: Config, client: AsyncOpenAI, bot_username: str | None) -> Dispatcher:
     dp = Dispatcher()
     dp.update.outer_middleware(AllowedUsersMiddleware(config.allowed_user_ids))
+    inline_cache: dict[tuple[int, str], _CachedGeneration] = {}
+
+    def _prune_inline_cache(now: float) -> None:
+        expired = [
+            key
+            for key, entry in inline_cache.items()
+            if entry.task.done() and (now - entry.created_at) > INLINE_CACHE_TTL_SECONDS
+        ]
+        for key in expired:
+            inline_cache.pop(key, None)
 
     @dp.inline_query()
     async def handle_inline_query(query: InlineQuery) -> None:
-        prompt = query.query.strip()
+        prompt = extract_triggered_inline_prompt(query.query)
         if not prompt:
             await query.answer(results=[], cache_time=0, is_personal=True)
             return
 
-        # Temporary reply_markup is required so Telegram returns inline_message_id in chosen_inline_result.
-        temp_markup = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text=PLACEHOLDER_TEXT, callback_data="noop")]]
-        )
-        article = InlineQueryResultArticle(
-            id=uuid4().hex,
-            title="Ask AI",
-            description=truncate_telegram_text(prompt, limit=120),
-            input_message_content=InputTextMessageContent(message_text=PLACEHOLDER_TEXT),
-            reply_markup=temp_markup,
-        )
-        await query.answer(results=[article], cache_time=0, is_personal=True)
+        now = time.monotonic()
+        _prune_inline_cache(now)
+        cache_key = (query.from_user.id, prompt)
+        entry = inline_cache.get(cache_key)
+        if entry is None or (entry.task.done() and (now - entry.created_at) > INLINE_CACHE_TTL_SECONDS):
+            entry = _CachedGeneration(
+                task=asyncio.create_task(generate_llm_response(client, config, prompt)),
+                created_at=now,
+            )
+            inline_cache[cache_key] = entry
 
-    @dp.chosen_inline_result()
-    async def handle_chosen_inline_result(chosen: ChosenInlineResult, bot: Bot) -> None:
-        prompt = chosen.query.strip()
-        if not prompt or not chosen.inline_message_id:
+        try:
+            response_text = await asyncio.wait_for(asyncio.shield(entry.task), timeout=INLINE_WAIT_SECONDS)
+        except TimeoutError:
+            logger.info("Inline generation exceeded %.1fs for user %s; continuing in background", INLINE_WAIT_SECONDS, query.from_user.id)
             return
-        await stream_to_inline_message(bot, client, config, chosen.inline_message_id, prompt)
+
+        article = build_inline_article(response_text)
+        try:
+            await query.answer(results=[article], cache_time=0, is_personal=True)
+        except TelegramBadRequest as exc:
+            if "can't parse entities" in str(exc).lower():
+                fallback = InlineQueryResultArticle(
+                    id=uuid4().hex,
+                    title="AI Response",
+                    description=truncate_telegram_text(response_text, limit=120),
+                    input_message_content=InputTextMessageContent(
+                        message_text=truncate_telegram_text(response_text),
+                    ),
+                )
+                await query.answer(results=[fallback], cache_time=0, is_personal=True)
+                return
+            logger.warning("Failed to answer inline query %s: %s", query.id, exc)
 
     @dp.guest_message()
     async def handle_guest_message(message: Message, bot: Bot) -> None:
@@ -416,7 +503,7 @@ async def main() -> None:
         logger.info("Starting bot @%s (allowed users: %d)", me.username, len(config.allowed_user_ids))
         await dp.start_polling(
             bot,
-            allowed_updates=["inline_query", "chosen_inline_result", "guest_message"],
+            allowed_updates=["inline_query", "guest_message"],
         )
     finally:
         await client.close()
