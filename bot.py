@@ -29,7 +29,7 @@ EDIT_THROTTLE_SECONDS = 1.5
 INLINE_WAIT_SECONDS = 12.0
 INLINE_CACHE_TTL_SECONDS = 120.0
 INLINE_TRIGGER_SUFFIX = "0"
-PLACEHOLDER_TEXT = "⏳ Generating..."
+DEFAULT_PLACEHOLDER_TEXT = "..."
 DEFAULT_LLM_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_INLINE_MODEL = "google/gemini-3.8-flash"
 
@@ -44,6 +44,7 @@ class Config:
     llm_api_key: str
     inline_model: str
     system_prompt: str
+    placeholder_text: str = DEFAULT_PLACEHOLDER_TEXT
 
 
 def parse_allowed_user_ids(raw: str | None) -> frozenset[int]:
@@ -80,6 +81,7 @@ def load_config() -> Config:
     llm_base_url = os.getenv("LLM_BASE_URL", DEFAULT_LLM_BASE_URL).strip() or DEFAULT_LLM_BASE_URL
     inline_model = os.getenv("INLINE_MODEL", DEFAULT_INLINE_MODEL).strip() or DEFAULT_INLINE_MODEL
     system_prompt = os.getenv("SYSTEM_PROMPT", "").strip()
+    placeholder_text = os.getenv("PLACEHOLDER_TEXT", DEFAULT_PLACEHOLDER_TEXT).strip() or DEFAULT_PLACEHOLDER_TEXT
 
     return Config(
         bot_token=bot_token,
@@ -88,6 +90,7 @@ def load_config() -> Config:
         llm_api_key=llm_api_key,
         inline_model=inline_model,
         system_prompt=system_prompt,
+        placeholder_text=placeholder_text,
     )
 
 
@@ -332,10 +335,10 @@ async def stream_to_inline_message(
             await safe_edit_inline_message(bot, inline_message_id, final_bounded)
     except OpenAIError:
         logger.exception("LLM API error while handling inline message %s", inline_message_id)
-        await safe_edit_inline_message(bot, inline_message_id, "Error: LLM API request failed.")
+        await safe_edit_inline_message(bot, inline_message_id, "Request failed")
     except Exception:
         logger.exception("Unexpected error while handling inline message %s", inline_message_id)
-        await safe_edit_inline_message(bot, inline_message_id, "Error: failed to generate response.")
+        await safe_edit_inline_message(bot, inline_message_id, "Request failed")
 
 
 async def generate_llm_response(
@@ -389,7 +392,7 @@ def build_inline_article(response_text: str) -> InlineQueryResultArticle:
 
     return InlineQueryResultArticle(
         id=uuid4().hex,
-        title="AI Response",
+        title="Response",
         description=truncate_telegram_text(response_text, limit=120),
         input_message_content=content,
     )
@@ -446,7 +449,7 @@ def build_dispatcher(config: Config, client: AsyncOpenAI, bot_username: str | No
             if "can't parse entities" in str(exc).lower():
                 fallback = InlineQueryResultArticle(
                     id=uuid4().hex,
-                    title="AI Response",
+                    title="Response",
                     description=truncate_telegram_text(response_text, limit=120),
                     input_message_content=InputTextMessageContent(
                         message_text=truncate_telegram_text(response_text),
@@ -467,8 +470,8 @@ def build_dispatcher(config: Config, client: AsyncOpenAI, bot_username: str | No
         sent = await message.answer_guest_query(
             result=InlineQueryResultArticle(
                 id=uuid4().hex,
-                title="AI Response",
-                input_message_content=InputTextMessageContent(message_text=PLACEHOLDER_TEXT),
+                title="Response",
+                input_message_content=InputTextMessageContent(message_text=config.placeholder_text),
             )
         )
         if sent.inline_message_id:

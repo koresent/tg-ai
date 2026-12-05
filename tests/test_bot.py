@@ -60,6 +60,17 @@ def test_load_config_requires_allowed_users(monkeypatch: pytest.MonkeyPatch) -> 
         tg_bot.load_config()
 
 
+def test_load_config_placeholder_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("ALLOWED_USER_IDS", "1")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test")
+    monkeypatch.delenv("PLACEHOLDER_TEXT", raising=False)
+    assert tg_bot.load_config().placeholder_text == tg_bot.DEFAULT_PLACEHOLDER_TEXT
+
+    monkeypatch.setenv("PLACEHOLDER_TEXT", "⏳ Поиск...")
+    assert tg_bot.load_config().placeholder_text == "⏳ Поиск..."
+
+
 def test_truncate_telegram_text() -> None:
     short = "hello"
     assert tg_bot.truncate_telegram_text(short) == "hello"
@@ -161,7 +172,7 @@ def test_stream_to_inline_message_api_error() -> None:
 
         await tg_bot.stream_to_inline_message(bot, client, config, "inline-2", "hi")
         last_call = bot.edit_message_text.await_args_list[-1].kwargs
-        assert last_call["text"] == "Error: LLM API request failed."
+        assert last_call["text"] == "Request failed"
         assert last_call["parse_mode"] == ParseMode.HTML
         assert last_call["reply_markup"] is None
 
